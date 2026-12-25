@@ -6,6 +6,10 @@
 //!
 //! The parent grants access only to specific project folders via POSIX ACLs (`setfacl`) and
 //! symlinks, and can terminate or inspect sub-account processes at any time.
+//!
+//! Only accounts that input-director itself created (recorded in the registry) are
+//! sub-accounts. Pre-existing human accounts on the machine are never adopted, listed,
+//! shared with, or used to run programs.
 
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
@@ -23,10 +27,20 @@ pub struct SubAccountInfo {
     pub home: PathBuf,
     pub shared_paths: Vec<PathBuf>,
     pub created_at_unix: u64,
+    /// True when an existing account was registered rather than created.
+    #[serde(default)]
+    pub adopted: bool,
+}
+
+fn parent_home() -> Result<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| anyhow!("HOME is not set"))
 }
 
 pub fn subaccount_registry_dir() -> Result<PathBuf> {
-    let dir = PathBuf::from("/home/raymondj/.config/input-director/subaccounts");
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .map_or_else(|| parent_home().map(|h| h.join(".config")), Ok)?;
+    let dir = config.join("input-director").join("subaccounts");
     if !dir.exists() {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     }
@@ -68,32 +82,26 @@ pub fn list() -> Result<Vec<SubAccountInfo>> {
             }
         }
     }
-    // Also include existing system accounts like 'james' or 'genysis' if present
-    for sys in ["james", "genysis"] {
-        if !out.iter().any(|a| a.username == sys) {
-            if let Some((uid, gid, home)) = get_user_id(sys) {
-                out.push(SubAccountInfo {
-                    username: sys.to_string(),
-                    uid,
-                    gid,
-                    home,
-                    shared_paths: vec![],
-                    created_at_unix: 0,
-                });
-            }
-        }
-    }
     out.sort_by(|a, b| a.username.cmp(&b.username));
     Ok(out)
 }
 
-/// Create a new dedicated Linux sub-account.
-/// Requires pkexec/sudo elevation for useradd and permissions setup.
-pub fn create(username: &str, shared_dirs: &[PathBuf]) -> Result<SubAccountInfo> {
+/// Create a new dedicated Linux sub-account, or (with `adopt_existing`) register an
+/// existing account that the human has confirmed is an AI account (e.g. `genysis`).
+/// Adoption never changes the account's password, shell or home permissions; it only
+/// records it and installs the sudo rule the parent needs to launch programs as it.
+/// Requires pkexec elevation for useradd and the sudoers rule.
+pub fn create(username: &str, shared_dirs: &[PathBuf], adopt_existing: bool) -> Result<SubAccountInfo> {
     crate::session::validate_name(username)?;
 
-    if get_user_id(username).is_none() {
-        // Run useradd
+    let exists = get_user_id(username).is_some();
+    let registered = load(username).is_ok();
+    if exists && !registered && !adopt_existing {
+        bail!("'{username}' is an existing account that input-director did not create; \
+               refusing to adopt it. Only if the human confirms it is an AI account, rerun \
+               with --adopt-existing");
+    }
+    if !exists {
         let status = Command::new("pkexec")
             .args(["useradd", "-m", "-s", "/bin/bash", username])
             .status()
@@ -101,25 +109,13 @@ pub fn create(username: &str, shared_dirs: &[PathBuf]) -> Result<SubAccountInfo>
         if !status.success() {
             bail!("pkexec useradd failed with exit code {:?}", status.code());
         }
-
-        // Lock password
-        let _ = Command::new("pkexec")
-            .args(["passwd", "-l", username])
-            .status();
-
-        // Lock down subaccount home directory to 0750
+        // New accounts: locked password, home 0750.
+        let _ = Command::new("pkexec").args(["passwd", "-l", username]).status();
         let _ = Command::new("pkexec")
             .args(["chmod", "750", &format!("/home/{username}")])
             .status();
-
-        // Add parent sudoers rule so parent user can run commands as this subaccount without prompt
-        let sudoers_entry = format!("raymondj ALL=({username}) NOPASSWD: ALL\n");
-        let sudoers_file = format!("/etc/sudoers.d/99-input-director-{username}");
-        let cmd = format!("printf '%s' '{sudoers_entry}' > '{sudoers_file}' && chmod 440 '{sudoers_file}'");
-        let _ = Command::new("pkexec")
-            .args(["sh", "-c", &cmd])
-            .status();
     }
+    install_sudo_rule(username)?;
 
     let (uid, gid, home) = get_user_id(username)
         .ok_or_else(|| anyhow!("user '{username}' does not exist after creation"))?;
@@ -130,6 +126,7 @@ pub fn create(username: &str, shared_dirs: &[PathBuf]) -> Result<SubAccountInfo>
         gid,
         home,
         shared_paths: Vec::new(),
+        adopted: exists && !registered,
         created_at_unix: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -146,6 +143,36 @@ pub fn create(username: &str, shared_dirs: &[PathBuf]) -> Result<SubAccountInfo>
     Ok(info)
 }
 
+/// Let the parent run programs as `username` without a password prompt. Skipped when it
+/// already works. The rule file is validated with `visudo -cf` and removed if invalid, so a
+/// bad write can never break sudo.
+fn install_sudo_rule(username: &str) -> Result<()> {
+    let works = Command::new("sudo")
+        .args(["-n", "-u", username, "true"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if works {
+        return Ok(());
+    }
+    let parent = std::env::var("USER").context("USER is not set")?;
+    crate::session::validate_name(&parent)?;
+    let file = format!("/etc/sudoers.d/99-input-director-{username}");
+    let entry = format!("{parent} ALL=({username}) NOPASSWD: ALL");
+    // Names are validated to [A-Za-z0-9_-]; values reach sh as positional arguments.
+    let script = "printf '%s\\n' \"$1\" > \"$2\" && chmod 440 \"$2\" && visudo -cf \"$2\" >/dev/null || { rm -f \"$2\"; exit 1; }";
+    let status = Command::new("pkexec")
+        .args(["sh", "-c", script, "sh", &entry, &file])
+        .status()
+        .context("failed to execute pkexec for the sudo rule")?;
+    if !status.success() {
+        bail!("installing the sudo rule for '{username}' failed or was cancelled");
+    }
+    Ok(())
+}
+
 fn save(info: &SubAccountInfo) -> Result<()> {
     let path = account_file(&info.username)?;
     fs::write(path, serde_json::to_vec_pretty(info)?)?;
@@ -154,23 +181,40 @@ fn save(info: &SubAccountInfo) -> Result<()> {
 
 /// Grant a subaccount read/write access to a specific folder in the parent's directory.
 pub fn grant_folder(username: &str, folder: &Path, readonly: bool) -> Result<()> {
+    require_registered(username)?;
     if !folder.exists() {
         bail!("path '{}' does not exist", folder.display());
     }
+    let folder = folder.canonicalize()?;
+    let folder = folder.as_path();
 
-    let parent_home = "/home/raymondj";
-    // 1. Grant traversal on parent home
-    let status = Command::new("setfacl")
-        .args(["-m", &format!("u:{username}:rx"), parent_home])
-        .status()?;
-    if !status.success() {
-        bail!("failed to grant traversal on parent home");
+    // 1. Execute-only traversal on each directory from the parent's home down to the
+    //    shared folder: the sub-account can pass through but cannot list anything, so it
+    //    never sees the parent's other files (previously `rx` on $HOME exposed every
+    //    world-readable file under it).
+    let home = parent_home()?.canonicalize()?;
+    if folder.starts_with(&home) {
+        let mut dir = folder.parent();
+        while let Some(d) = dir {
+            if !d.starts_with(&home) {
+                break;
+            }
+            let status = Command::new("setfacl")
+                .args(["-m", &format!("u:{username}:x")])
+                .arg(d)
+                .status()?;
+            if !status.success() {
+                bail!("failed to grant traversal on {}", d.display());
+            }
+            dir = d.parent();
+        }
     }
 
-    // 2. Grant permissions on target directory
-    let perms = if readonly { "rx" } else { "rwx" };
+    // 2. Grant permissions on target directory (capital X: execute only on directories)
+    let perms = if readonly { "rX" } else { "rwX" };
     let status = Command::new("setfacl")
-        .args(["-R", "-m", &format!("u:{username}:{perms}"), &folder.display().to_string()])
+        .args(["-R", "-m", &format!("u:{username}:{perms}")])
+        .arg(folder)
         .status()?;
     if !status.success() {
         bail!("failed to set ACL on folder");
@@ -178,16 +222,19 @@ pub fn grant_folder(username: &str, folder: &Path, readonly: bool) -> Result<()>
 
     // Also set default ACL so new files inherit access
     let _ = Command::new("setfacl")
-        .args(["-d", "-R", "-m", &format!("u:{username}:{perms}"), &folder.display().to_string()])
+        .args(["-d", "-R", "-m", &format!("u:{username}:{perms}")])
+        .arg(folder)
         .status();
 
     // 3. Create symlink in subaccount's home directory if possible
     if let Some((_, _, home)) = get_user_id(username) {
         if let Some(name) = folder.file_name() {
             let link = home.join(name);
-            let cmd = format!("ln -sfn '{}' '{}' && chown -h {username}:{username} '{}'", folder.display(), link.display(), link.display());
-            let _ = Command::new("pkexec")
-                .args(["sh", "-c", &cmd])
+            // No shell: paths are passed as separate argv entries.
+            let _ = Command::new("sudo")
+                .args(["-n", "-u", username, "ln", "-sfn"])
+                .arg(folder)
+                .arg(&link)
                 .status();
         }
     }
@@ -205,6 +252,7 @@ pub fn grant_folder(username: &str, folder: &Path, readonly: bool) -> Result<()>
 
 /// Revoke a subaccount's access to a shared folder.
 pub fn revoke_folder(username: &str, folder: &Path) -> Result<()> {
+    require_registered(username)?;
     let _ = Command::new("setfacl")
         .args(["-R", "-x", &format!("u:{username}"), &folder.display().to_string()])
         .status();
@@ -215,9 +263,9 @@ pub fn revoke_folder(username: &str, folder: &Path) -> Result<()> {
     if let Some((_, _, home)) = get_user_id(username) {
         if let Some(name) = folder.file_name() {
             let link = home.join(name);
-            let cmd = format!("rm -f '{}'", link.display());
-            let _ = Command::new("pkexec")
-                .args(["sh", "-c", &cmd])
+            let _ = Command::new("sudo")
+                .args(["-n", "-u", username, "rm", "-f"])
+                .arg(&link)
                 .status();
         }
     }
@@ -236,18 +284,13 @@ pub fn load(username: &str) -> Result<SubAccountInfo> {
         let data = fs::read(&path)?;
         return Ok(serde_json::from_slice(&data)?);
     }
-    // Fallback for system accounts
-    if let Some((uid, gid, home)) = get_user_id(username) {
-        return Ok(SubAccountInfo {
-            username: username.to_string(),
-            uid,
-            gid,
-            home,
-            shared_paths: vec![],
-            created_at_unix: 0,
-        });
-    }
-    bail!("no such subaccount '{username}'")
+    bail!("no such sub-account '{username}' (only accounts created by input-director qualify)")
+}
+
+/// The account must be one input-director created; human accounts are refused.
+pub fn require_registered(username: &str) -> Result<SubAccountInfo> {
+    crate::session::validate_name(username)?;
+    load(username)
 }
 
 /// Grant access to the Wayland seat socket so the subaccount can display onto the seat.

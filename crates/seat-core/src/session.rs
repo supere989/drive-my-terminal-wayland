@@ -139,11 +139,30 @@ impl Proc {
     fn signal(&self, sig: i32) {
         if self.alive() {
             // SAFETY: plain kill(2) on a PID we verified is the process we spawned.
-            unsafe {
-                libc::kill(self.pid as i32, sig);
+            let rc = unsafe { libc::kill(self.pid as i32, sig) };
+            // A process running as a sub-account cannot be signalled by the parent
+            // directly; signal it as that user (cmd is recorded as "[user] ...").
+            if rc != 0 {
+                if let Some(user) = self.cmd.strip_prefix('[').and_then(|r| r.split_once(']')).map(|x| x.0) {
+                    let _ = Command::new("sudo")
+                        .args(["-n", "-u", user, "kill", &format!("-{sig}"), &self.pid.to_string()])
+                        .stdout(Stdio::null()).stderr(Stdio::null()).status();
+                }
             }
         }
     }
+}
+
+/// The Xwayland display (e.g. `:1`) started by this seat's kwin, if any.
+fn xwayland_display(kwin_pid: u32) -> Option<String> {
+    let children = fs::read_to_string(format!("/proc/{kwin_pid}/task/{kwin_pid}/children")).ok()?;
+    for pid in children.split_whitespace() {
+        let cmdline = fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?;
+        if cmdline.contains("Xwayland") {
+            return cmdline.split('\0').find(|a| a.starts_with(':')).map(String::from);
+        }
+    }
+    None
 }
 
 fn env_for(info_dir: &Path, bus: &str) -> Vec<(String, String)> {
@@ -365,37 +384,69 @@ pub fn launch_as(name: &str, user: Option<&str>, argv: &[String], extra_env: &[(
     }
     let socket_path = runtime_dir()?.join(&info.socket);
     if let Some(username) = user {
+        // Only input-director's own sub-accounts may run programs in a seat.
+        crate::subaccount::require_registered(username)?;
         // Ensure subaccount has ACL access to the wayland socket
         crate::subaccount::grant_seat_access(username, &socket_path)?;
     }
     let (prog, args) = argv.split_first().ok_or_else(|| anyhow!("empty command"))?;
     let log = info.dir.join(format!("app-{}.log", info.apps.len()));
+
+    // Environment the program needs to reach the seat. Built as a list because `sudo`
+    // resets the environment: for a sub-account it is passed explicitly through `env`.
+    let mut env: Vec<(String, String)> = vec![
+        ("QT_QPA_PLATFORM".into(), "wayland".into()),
+        ("GDK_BACKEND".into(), "wayland".into()),
+        ("MOZ_ENABLE_WAYLAND".into(), "1".into()),
+        ("ELECTRON_OZONE_PLATFORM_HINT".into(), "wayland".into()),
+        ("SDL_VIDEODRIVER".into(), "wayland".into()),
+        ("XDG_SESSION_TYPE".into(), "wayland".into()),
+    ];
+    if info.xwayland {
+        if let Some(display) = xwayland_display(info.kwin.pid) {
+            env.push(("DISPLAY".into(), display));
+        }
+    }
+    if let Some(username) = user {
+        // A sub-account cannot use the parent's runtime dir, private bus or seat config
+        // dirs (all 0700 to the parent). It gets the seat socket by absolute path, its own
+        // runtime dir, and its own home's config.
+        env.push(("WAYLAND_DISPLAY".into(), socket_path.display().to_string()));
+        let rt = format!("/tmp/idir-rt-{username}");
+        let made = Command::new("sudo")
+            .args(["-n", "-u", username, "mkdir", "-p", "-m", "700", &rt])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !made {
+            bail!("cannot prepare a runtime dir as '{username}' (is the sudo rule installed?)");
+        }
+        env.push(("XDG_RUNTIME_DIR".into(), rt));
+    } else {
+        env.push(("WAYLAND_DISPLAY".into(), info.socket.clone()));
+        env.extend(env_for(&info.dir, &info.bus_address));
+    }
+    env.extend(extra_env.iter().cloned());
+
     let mut cmd = if let Some(username) = user {
         let mut c = Command::new("sudo");
-        c.args(["-u", username, prog]);
-        c.args(args);
+        c.args(["-n", "-u", username, "env"]);
+        for (k, v) in &env {
+            c.arg(format!("{k}={v}"));
+        }
+        c.arg(prog).args(args);
         c
     } else {
         let mut c = Command::new(prog);
-        c.args(args);
+        c.args(args).env_remove("DISPLAY");
+        for (k, v) in &env {
+            c.env(k, v);
+        }
         c
     };
-    cmd.env_remove("DISPLAY")
-        .env("WAYLAND_DISPLAY", &info.socket)
-        .env("QT_QPA_PLATFORM", "wayland")
-        .env("GDK_BACKEND", "wayland")
-        .env("MOZ_ENABLE_WAYLAND", "1")
-        .env("ELECTRON_OZONE_PLATFORM_HINT", "wayland")
-        .env("SDL_VIDEODRIVER", "wayland")
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::from(File::create(&log)?))
         .stderr(Stdio::from(File::options().append(true).create(true).open(&log)?));
-    for (k, v) in env_for(&info.dir, &info.bus_address) {
-        cmd.env(k, v);
-    }
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
     detach(&mut cmd);
     let child = cmd.spawn().with_context(|| format!("launching {prog}"))?;
     let proc = Proc::new(

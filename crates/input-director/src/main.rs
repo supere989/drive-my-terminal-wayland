@@ -99,6 +99,9 @@ enum SubaccountCmd {
         /// Directories in parent account to share via ACL
         #[arg(long)]
         share: Vec<std::path::PathBuf>,
+        /// Register an EXISTING account the human confirmed is an AI account (e.g. genysis).
+        #[arg(long)]
+        adopt_existing: bool,
     },
     /// List registered sub-accounts and their permissions.
     List {
@@ -171,8 +174,8 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Subaccount(SubaccountCmd::Create { username, share }) => {
-            let info = seat_core::subaccount::create(&username, &share)?;
+        Cmd::Subaccount(SubaccountCmd::Create { username, share, adopt_existing }) => {
+            let info = seat_core::subaccount::create(&username, &share, adopt_existing)?;
             println!("created sub-account '{}' (uid={}): home={}", info.username, info.uid, info.home.display());
             for p in &info.shared_paths {
                 println!("  shared: {}", p.display());
