@@ -65,6 +65,13 @@ construction backend first.
 
 ### Backend A — `nested-kwin` (default, ships first)
 
+Wallet amendment (2026-11-01): each private bus exposes a same-user wallet relay
+to the desktop's authenticated KWallet/Secret Service. All window/input services
+stay private; see [shared wallet architecture and analysis](docs/shared-wallet.md).
+
+    seat app -> private bus -> wallet bridge -> desktop bus -> unlocked ksecretd
+    seat app -> private bus -> private KWin (input, focus, screenshots)
+
 One headless `kwin_wayland --virtual` per agent session, on a **private D-Bus session
 bus**, with its own Wayland socket and private `XDG_CONFIG_HOME`/`XDG_STATE_HOME`/
 `XDG_CACHE_HOME`. Verified empirically on this host (KWin 6.7.5):

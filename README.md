@@ -12,6 +12,7 @@ Wayland compositor protocols do not allow directing input to arbitrary unfocused
 
 `drive-my-terminal-wayland` implements **Backend A (Isolated Virtual Seats)**:
 - Creates an on-demand, headless `kwin_wayland --virtual` instance connected to an isolated private D-Bus session bus.
+- Shares the desktop YubiKey-unlocked KWallet through a per-seat Rust relay; app and wallet logs remain separate. See [shared wallet](docs/shared-wallet.md).
 - Runs with its own Wayland socket (`idir-<name>`) and sandboxed configuration directories (`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`).
 - Input is injected via KWin's private `org.kde.KWin.EIS.RemoteDesktop` (libei / `reis`), reaching only the agent seat.
 - Screen capture via KWin's `org.kde.KWin.ScreenShot2` produces high-resolution PNG snapshots (including the agent cursor).
@@ -90,4 +91,35 @@ input-director mcp
 ```bash
 cargo build --release
 cargo test --workspace
+install -m755 target/release/{input-director,input-director-tray,input-director-wallet-bridge} ~/.local/bin/
 ```
+
+## AI Desktops tray manager
+
+`input-director-tray` is a native Rust/KDE StatusNotifier application. Run it on
+the human Plasma session, outside every managed seat, so its controls remain
+available if a seat freezes. Click the desktop icon to see live seat status,
+recorded application counts, screenshot previews, diagnostic folders and stop
+controls. Confirmation precedes every stop; stuck recorded processes are
+force-terminated by the existing PID/start-time checked teardown. Stop-all
+orders nested seats before parents. Quitting the tray leaves seats running.
+
+**Pin to left monitor** shows a seat full screen; **Unpin** minimizes it and
+keeps it running. Both need a seat started with `--display`. They run
+`~/scripts/seat-monitor.sh`, so install it first:
+`install -Dm755 scripts/seat-monitor.sh ~/scripts/seat-monitor.sh`. The script
+also accepts `rightmost` or a monitor name, for example `pin SEAT HDMI-A-1`.
+
+Build: `cargo build --release -p input-director-tray`. Runtime prerequisites:
+Plasma StatusNotifierWatcher, `kdialog`, `xdg-open`, and the installed
+`~/.local/bin/input-director` (for screenshots). Install the executable in
+`~/.local/bin` and create an `AI Desktops` desktop entry there or in your
+application menu. An entry in `~/.config/autostart` starts it at login. The tray
+uses a per-runtime lock to prevent duplicate icons. No privileged service is
+needed. Run the manager outside any private `DBUS_SESSION_BUS_ADDRESS`.
+
+Status means compositor process liveness, not proof that an application responds.
+Individual parent-seat shutdown disconnects nested compositors; stop nested
+seats first, or use Stop all. Untracked daemonized processes may outlive their
+windows. The registry is owned by the same Linux user; this is a management
+interface, not a security boundary against malicious registry modification.

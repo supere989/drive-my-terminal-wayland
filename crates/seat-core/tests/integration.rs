@@ -13,6 +13,7 @@ fn test_session_lifecycle_and_cleanup() {
     assert_eq!(info.name, name);
     assert!(info.kwin.alive());
     assert!(info.dbus.alive());
+    assert!(info.wallet_bridge.as_ref().expect("wallet bridge").alive());
 
     let list = session::list().expect("list sessions");
     assert!(list.iter().any(|s| s.name == name));
@@ -23,6 +24,7 @@ fn test_session_lifecycle_and_cleanup() {
     std::thread::sleep(Duration::from_millis(500));
     assert!(!info.kwin.alive(), "kwin should be terminated");
     assert!(!info.dbus.alive(), "dbus should be terminated");
+    assert!(!info.wallet_bridge.as_ref().unwrap().alive(), "wallet bridge should be terminated");
 
     let list_after = session::list().expect("list sessions after stop");
     assert!(!list_after.iter().any(|s| s.name == name));
