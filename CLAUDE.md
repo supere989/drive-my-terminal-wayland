@@ -1,116 +1,97 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guidance for AI agents (Claude Code, Codex, Gemini/Antigravity, Grok, Kimi, OpenCode,
+Hermes) working **on** this repository. `AGENTS.md` is a symlink to this file.
 
-## Project status
+To **use** the tool rather than develop it, read
+[`agent-skill/input-director/SKILL.md`](agent-skill/input-director/SKILL.md) — the same
+skill is installed in every agent's global skills folder.
 
-**Nothing is implemented yet.** This repo currently contains only this file. The
-content below is the architecture direction agreed with the user, written so that
-whichever session starts Phase 0 doesn't have to re-derive it. Do not assume any of
-the directories or crates described below exist — check before referencing them.
+## What this is
 
-## The two goals
+`input-director` gives an AI agent its own isolated seat on the human's KDE Plasma
+(KWin, Wayland) desktop: its own cursor, keyboard stream and focus, with zero effect on
+the human's pointer, focus or windows. Status as of 2026-10-10: **Phase 0 and Phase 1 are
+implemented and working** (verified end to end: start seat, launch Konsole, click, type,
+screenshot, stop).
 
-1. Direct keyboard/mouse input to any process in the Wayland session.
-2. A "Desktop Work Application and Control system": virtual desktops as first-class
-   AI workspaces. An AI agent works inside one; the user switches to it to watch in
-   realtime. This requires **Dual Simultaneous Input Control** — two or more
-   independent input layers (human + AI) coexisting in the active session at the same
-   time, across multi-monitor/multi-desktop configurations. This is *not* focus
-   stealing (grab-then-release) — both input layers must be able to act concurrently
-   without interfering with each other.
+- [`SPEC.md`](SPEC.md) (revision 2) is the current specification and **supersedes the
+  original direction notes** where they conflict (the original notes are in git history).
+- [`docs/research/phase0-kwin-seat-study.md`](docs/research/phase0-kwin-seat-study.md)
+  holds the Phase 0 evidence from KWin 6.7.5's source.
 
-Goal 2 is the harder, novel part. Goal 1 turns out to be subsumed by it (see below).
+## Phase 0 outcome (the decision gate, recorded)
 
-## Key technical facts (established via research, not to be re-derived or assumed away)
+The original plan was to fork KWin and add a second, synthetic-only `wl_seat`. Reading
+KWin 6.7.5 showed the Wayland protocol layer is multi-seat but the compositor core is not
+(one `SeatInterface`, single `InputRedirection`, single `Workspace::m_activeWindow`,
+singleton cursors; ~2,000-2,500 LOC of invasive C++ and no XWayland coverage). Per the
+gate ("revisit on evidence"), the user's KWin is **not** forked. Backend A ships instead:
+one headless `kwin_wayland --virtual` per agent seat, isolated by construction. The fork
+remains an optional, gated Backend C (SPEC §3); a Rust/Smithay compositor is Backend B
+(long term).
 
-- **Standard Wayland virtual-input protocols route through the existing seat's
-  focus.** `zwp_virtual_keyboard_v1`, `zwlr_virtual_pointer_v1`, and the modern
-  `xdg-desktop-portal` `RemoteDesktop.ConnectToEIS` + libei path all inject events that
-  go wherever the compositor currently has focus. None of them let a client target an
-  arbitrary *unfocused* window directly — you'd have to switch focus to it first
-  ("steal, inject, restore"). This is why Goal 1, attempted in isolation with existing
-  protocols, cannot give simultaneous/non-stealing behavior.
-- **Multi-seat is the primitive that actually solves this.** Wayland/wlroots support
-  multiple independent seats — each with its own pointer/keyboard and its own focus —
-  coexisting in one session. This has been demonstrated on Sway (e.g. SDL's multi-seat
-  support was tested there with two physical keyboard/mouse pairs held by two
-  independent seats simultaneously). If a *synthetic-only* seat (no physical hardware,
-  driven entirely by an AI-controlled process) can hold its own independent focus
-  alongside the human's real seat, then Goal 1 and Goal 2 converge: the AI simply
-  focuses windows on its own seat, and nothing needs to be "stolen" from the human.
-- **The daily-driver compositor is KDE Plasma (KWin), not a wlroots compositor.**
-  Unlike Sway, KWin has no documented multi-seat / independent-focus precedent found
-  during research. This means the core feasibility question for Goal 2 is open and
-  must be answered by reading KWin's own source, not by analogy to Sway/wlroots.
-- **KWin already implements `ConnectToEIS`/libei today** (confirmed via KDE Connect's
-  Wayland remote-input bridge projects, which use exactly this path). This gives Goal
-  1 a working-today implementation path independent of any fork: inject via the
-  existing portal RemoteDesktop session, accepting the "raise focus, then inject"
-  limitation until Phase 2 lands.
-- **One workspace is visible per output at a time.** "Watch the AI live" means either
-  the AI gets a dedicated monitor, or the human time-multiplexes by switching to its
-  virtual desktop/Activity. Two desktops simultaneously visible on one physical
-  monitor is not something standard Plasma switching provides.
-- **Decision, made explicitly by the user with the tradeoff disclosed:** fork and
-  extend KWin itself, rather than the lower-risk alternative of building a separate
-  nested compositor (e.g. with Smithay) that leaves KWin untouched. This is the
-  higher-risk, higher-integration path — there is no known prior art for multi-seat in
-  KWin, and it's a large, unfamiliar C++/Qt/KDE-Frameworks codebase. Don't second-guess
-  this choice or quietly steer back toward the nested-compositor alternative; if
-  Phase 0 proves KWin genuinely can't do this, that's the trigger to revisit — not a
-  hunch.
+## Layout
 
-## Phased architecture
+| Path | Role |
+|---|---|
+| `crates/seat-core/src/session.rs` | Spawn/track/teardown private `dbus-daemon` + `kwin_wayland`; `launch_as`; PIDs recorded with `/proc` start times. |
+| `crates/seat-core/src/eis.rs` | EIS/libei input driver via `reis` (`org.kde.KWin.EIS.RemoteDesktop.connectToEIS`). |
+| `crates/seat-core/src/keys.rs` | Unicode text and chord → evdev keycodes with `xkbcommon`. |
+| `crates/seat-core/src/shot.rs` | `org.kde.KWin.ScreenShot2.CaptureWorkspace` → PNG. |
+| `crates/seat-core/src/ops.rs` | move/click/scroll/key/type/screenshot operations. |
+| `crates/seat-core/src/subaccount.rs` | AI sub-accounts: dedicated Linux users created by this tool only (registry in `~/.config/input-director/subaccounts`), POSIX ACL folder sharing, sudoers rule. Pre-existing accounts such as `james`/`genysis` belong to people and are refused. |
+| `crates/input-director/src/main.rs` | CLI (`session`, `subaccount`, `launch`, `screenshot`, `move`, `click`, `scroll`, `key`, `type`, `mcp`). |
+| `crates/input-director/src/mcp.rs` | Stdio MCP server exposing the same operations. |
+| `crates/seat-tray/src/main.rs` | AI Desktops tray (`input-director-tray`): seat status, pin/unpin, screenshot, stop. |
+| `crates/wallet-bridge/src/main.rs` | Per-seat relay to the desktop's KWallet/Secret Service. See [`docs/shared-wallet.md`](docs/shared-wallet.md). |
+| `scripts/seat-monitor.sh` | Pin a seat's window full screen on a monitor, or minimize it. The tray runs the copy in `~/scripts/`. |
+| `scripts/verify-shared-wallet.py` | Live wallet check against the real desktop wallet; needs it unlocked. |
+| `agent-skill/input-director/SKILL.md` | Canonical agent usage skill. Edit here, then re-copy (see below). |
+| `scripts/spike-nested-kwin.sh` | Phase 0 spike. |
+| `.ref-kwin/` | Read-only KWin source checkout used for Phase 0 (untracked reference). |
 
-**Phase 0 — Feasibility spike (gates everything else, not yet started).**
-Clone KWin (`invent.kde.org/plasma/kwin`, GitHub mirror `github.com/KDE/kwin`) and
-investigate its Wayland server / input-redirection code to answer one empirical
-question: can KWin expose a second `wl_seat` driven only by synthetic input (via an
-internal EIS/libei bridge or a custom virtual-input path), with focus routed
-independently of the real seat, at least scoped to one virtual desktop/Activity? Do
-not assume the answer or specific source file locations in advance — confirm by
-reading the current KWin source. This is the highest-uncertainty part of the project.
-Decision gate: success → proceed to Phase 2 as scoped; failure → revisit the
-architecture (e.g. the nested-compositor alternative) rather than forcing it.
+Build and install the CLI, tray and wallet bridge together, as shown in
+[`README.md`](README.md#building-and-testing) (the installed files are copies). Test:
+`cargo build --workspace && cargo test --workspace` (the lifecycle test runs the built bridge).
 
-**Phase 1 — Goal 1 standalone tool (`input-director`).** Ships independently of
-Phase 0/2 succeeding or not. A Rust CLI/daemon that injects input into a chosen window
-today, using KWin's existing `org.freedesktop.portal.RemoteDesktop` →
-`ConnectToEIS` → libei path. Its EIS client code is meant to be reused inside the
-Phase 2 fork later — don't duplicate it.
+The skill is copied (not linked) into: `~/.claude/skills`, `~/.agents/skills`,
+`~/.codex/skills`, `~/.config/opencode/skills`, `~/.grok/skills`,
+`~/.gemini/antigravity/skills`, `~/.hermes/skills/software-development`. If you change
+the CLI or MCP surface, update the skill and re-copy it to all of them.
 
-**Phase 2 — KWin fork (dual-seat + AI-workspace binding).** Only start once Phase 0
-has confirmed feasibility. Fork `KDE/kwin` on GitHub. Add: (a) creation of additional
-seats not tied to physical udev devices; (b) scoping a seat's focus/input to a
-specific KDE virtual desktop/Activity, so the AI seat only ever touches windows on
-"its" desktop; (c) a DBus interface (KWin already exposes DBus extensively for
-scripting/Activities — the natural integration point) to create/tear down these seats
-and their desktop binding.
+## Rules for working on this code
 
-**Phase 3 — Control app ("Desktop Work Application and Control system").** A Rust
-app/daemon that creates a KDE virtual desktop, requests an AI-bound seat from the
-forked KWin over its Phase 2 DBus interface, launches the target agent process pinned
-to that desktop+seat, and lets the human switch to/observe it in realtime via normal
-Plasma virtual-desktop switching (plus optionally live thumbnails via KWin's existing
-screenshot/screencast DBus interfaces, for a dashboard view without switching away).
+- Production code is Rust (SPEC R5). Only an optional KWin fork may be C++.
+- Track and terminate child processes **by recorded PID** (with start time). Never
+  `pkill`/`killall`; `pkill kwin_wayland` kills the human's compositor.
+- Nothing may modify the human's `~/.config` (SPEC R7); seats get private XDG dirs.
+- Do not propose `ydotool`/`wtype`/`xdotool`/virtual-keyboard protocols for agent input;
+  they act on the human's seat and are ruled out by R1.
+- Stop any seat you start while testing. Do not touch seats you did not start (the user
+  runs long-lived ones such as `ai-left`).
 
-## Planned repository layout (not yet created)
+## Known issues (2026-10-10 review)
 
-- `input-director/` — Rust crate, Phase 1's standalone CLI/daemon.
-- `control-app/` — Rust crate, Phase 3's orchestration app.
-- `kwin/` — the forked KWin checkout (submodule or sibling clone), Phase 2.
-
-Language for everything outside the KWin fork itself (CLI tools, daemons, the control
-app): Rust. The KWin fork stays in KWin's native C++/Qt/KDE-Frameworks stack.
-
-## Working on this project
-
-- Don't propose "just use `wtype`/`ydotool`/virtual-keyboard-protocol" as a solution
-  to Goal 2 — that's the steal-then-inject model already ruled out above for the
-  non-stealing, simultaneous requirement. It's fine for Phase 1's more modest scope.
-- Phase 0's outcome is a hard dependency for Phase 2. Don't scaffold or write Phase 2
-  code before Phase 0 has produced a concrete, verified answer from reading KWin's
-  actual source.
-- When Phase 0 begins, record its findings (exact files, classes, and whether
-  multi-seat is feasible) back into this file so the decision gate is traceable.
+1. Fixed 2026-10-10: `grant_folder` used to set `u:<user>:rx` on `$HOME`, exposing every
+   world-readable file there. It now grants execute-only traversal on each parent
+   directory, `rX`/`rwX` on the shared folder, and passes paths without a shell.
+   ACLs granted by the old code are not removed automatically.
+2. Fixed 2026-10-10: only registry accounts are sub-accounts; `create` refuses existing
+   accounts unless `--adopt-existing` is given (human-only), and `launch --user` refuses
+   unregistered users. `genysis` (the Hermes agent account) is registered as adopted;
+   `james` belongs to a person and must never be used.
+2b. Fixed 2026-10-10: `launch --user` lost its environment through `sudo`; it now
+   passes the seat socket by absolute path, a per-user runtime dir and toolkit vars via
+   `sudo -n -u <user> env ...`, and teardown signals sub-account processes via sudo.
+3. Still open: the sudoers rule in `create` is written through `pkexec sh -c printf`
+   (names are validated to `[A-Za-z0-9_-]`, so not injectable today).
+4. `--display <monitor>` only makes the seat a nested window on the human's desktop; the
+   monitor name is recorded but not used for placement. Place it with `scripts/seat-monitor.sh`
+   or the tray. Pinning is not remembered across seat restarts.
+5. Fixed 2026-10-10: `$HOME`/`$XDG_CONFIG_HOME`/`$USER` replace hardcoded paths and names.
+6. The MCP server exposes `subaccount_share`/`subaccount_revoke`, which let any connected
+   agent change ACLs on the human's files. Gate or remove them before registering the MCP
+   server broadly.
+7. `session::launch_as` finds the seat's Xwayland `DISPLAY` only once Xwayland is running, and
+   KWin starts it on first use, so the first X11 app in a seat may get no `DISPLAY`.
