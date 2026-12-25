@@ -1,0 +1,12 @@
+[package]
+name = "input-director-tray"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+ksni = { version = "0.3.6", features = ["blocking"] }
+seat-core = { path = "../seat-core" }
+serde_json = "1"
+libc = "0.2"
