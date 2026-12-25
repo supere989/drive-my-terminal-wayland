@@ -12,6 +12,7 @@ Wayland compositor protocols do not allow directing input to arbitrary unfocused
 
 `drive-my-terminal-wayland` implements **Backend A (Isolated Virtual Seats)**:
 - Creates an on-demand, headless `kwin_wayland --virtual` instance connected to an isolated private D-Bus session bus.
+- Shares the desktop YubiKey-unlocked KWallet through a per-seat Rust relay; app and wallet logs remain separate. See [shared wallet](docs/shared-wallet.md).
 - Runs with its own Wayland socket (`idir-<name>`) and sandboxed configuration directories (`XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`).
 - Input is injected via KWin's private `org.kde.KWin.EIS.RemoteDesktop` (libei / `reis`), reaching only the agent seat.
 - Screen capture via KWin's `org.kde.KWin.ScreenShot2` produces high-resolution PNG snapshots (including the agent cursor).
@@ -90,7 +91,7 @@ input-director mcp
 ```bash
 cargo build --release
 cargo test --workspace
-install -m755 target/release/{input-director,input-director-tray} ~/.local/bin/
+install -m755 target/release/{input-director,input-director-tray,input-director-wallet-bridge} ~/.local/bin/
 ```
 
 ## AI Desktops tray manager

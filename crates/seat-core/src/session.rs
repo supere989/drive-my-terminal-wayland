@@ -39,6 +39,9 @@ pub struct SessionInfo {
     pub started_at_unix: u64,
     pub dbus: Proc,
     pub kwin: Proc,
+    /// Same-user wallet relay; absent in sessions created by older versions.
+    #[serde(default)]
+    pub wallet_bridge: Option<Proc>,
     pub apps: Vec<Proc>,
     pub dir: PathBuf,
 }
@@ -253,6 +256,58 @@ pub fn start(spec: &SessionSpec) -> Result<SessionInfo> {
     }
     let _ = fs::set_permissions(&bus_path, fs::Permissions::from_mode(0o600));
 
+    // Wallet authentication is shared with the user's desktop; compositor and
+    // application D-Bus names remain private to this seat. The relay owns only
+    // wallet names and gives every caller a distinct upstream connection.
+    let executable = std::env::current_exe()?;
+    let mut bridge_exe = executable.with_file_name("input-director-wallet-bridge");
+    // Cargo puts test executables some levels below ordinary binaries (how many depends on
+    // the Cargo version). Installed release builds only ever use the bridge beside them.
+    if cfg!(debug_assertions) && !bridge_exe.exists() {
+        if let Some(found) = executable.ancestors().skip(2)
+            .map(|dir| dir.join("input-director-wallet-bridge")).find(|p| p.is_file())
+        {
+            bridge_exe = found;
+        }
+    }
+    let desktop_bus = format!("unix:path={}", runtime_dir()?.join("bus").display());
+    let state_home = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
+    let bridge_logs = state_home.join("input-director/seats").join(&spec.name);
+    let bridge_result = (|| -> Result<Proc> {
+        let _ = fs::remove_file(dir.join("wallet-bridge.ready"));
+        let mut command = Command::new(&bridge_exe);
+        command.args([&bus_address, &desktop_bus])
+            .arg(&dir).arg(&bridge_logs)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(File::create(dir.join("wallet-bridge.log"))?))
+            .stderr(Stdio::from(File::create(dir.join("wallet-bridge.err.log"))?));
+        detach(&mut command);
+        let child = command.spawn().context("spawning shared wallet bridge")?;
+        let process = Proc::new(child.id(), "input-director-wallet-bridge");
+        std::mem::forget(child);
+        if let Err(error) = wait_for("shared wallet bridge", Duration::from_secs(8), || {
+            dir.join("wallet-bridge.ready").exists() || !process.alive()
+        }) {
+            process.signal(libc::SIGKILL);
+            return Err(error);
+        }
+        if !process.alive() || !dir.join("wallet-bridge.ready").exists() {
+            let detail = fs::read_to_string(dir.join("wallet-bridge.err.log")).unwrap_or_default();
+            process.signal(libc::SIGKILL);
+            bail!("shared wallet bridge failed: {detail}");
+        }
+        Ok(process)
+    })();
+    let wallet_bridge = match bridge_result {
+        Ok(process) => process,
+        Err(error) => {
+            dbus.signal(libc::SIGKILL);
+            let _ = fs::remove_dir_all(&dir);
+            return Err(error);
+        }
+    };
+
     // 2. nested compositor
     let mut kwin_cmd = Command::new("kwin_wayland");
     if let Some(ref _disp) = spec.display {
@@ -296,6 +351,7 @@ pub fn start(spec: &SessionSpec) -> Result<SessionInfo> {
     let kwin_child = match kwin_cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            wallet_bridge.signal(libc::SIGKILL);
             dbus.signal(libc::SIGKILL);
             let _ = fs::remove_dir_all(&dir);
             return Err(anyhow!(e).context("spawning kwin_wayland"));
@@ -317,6 +373,7 @@ pub fn start(spec: &SessionSpec) -> Result<SessionInfo> {
     });
     if let Err(e) = ready {
         kwin.signal(libc::SIGKILL);
+        wallet_bridge.signal(libc::SIGKILL);
         dbus.signal(libc::SIGKILL);
         let tail = fs::read_to_string(dir.join("kwin.err.log")).unwrap_or_default();
         let _ = fs::remove_dir_all(&dir);
@@ -338,6 +395,7 @@ pub fn start(spec: &SessionSpec) -> Result<SessionInfo> {
             .unwrap_or(0),
         dbus,
         kwin,
+        wallet_bridge: Some(wallet_bridge),
         apps: vec![],
         dir: dir.clone(),
     };
@@ -484,6 +542,7 @@ pub fn stop(name: &str) -> Result<()> {
         let apps: Vec<&Proc> = info.apps.iter().collect();
         terminate(&apps);
         terminate(&[&info.kwin]);
+        if let Some(bridge) = &info.wallet_bridge { terminate(&[bridge]); }
         terminate(&[&info.dbus]);
         let _ = fs::remove_file(runtime_dir()?.join(&info.socket));
         let _ = fs::remove_file(runtime_dir()?.join(format!("{}.lock", info.socket)));
@@ -499,6 +558,7 @@ pub fn live_processes(info: &SessionInfo) -> usize {
     info.apps
         .iter()
         .chain([&info.kwin, &info.dbus])
+        .chain(info.wallet_bridge.iter())
         .filter(|p| p.alive())
         .count()
 }
